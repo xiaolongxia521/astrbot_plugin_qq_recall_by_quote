@@ -206,15 +206,25 @@ def _extract_inner_quote(raw: dict[str, Any]) -> str:
 
 
 def _collect_alt_indices(raw: dict[str, Any]) -> list[str]:
-    """收集消息里可能出现的所有引用索引/ID。
+    """收集能标识“当前消息本身”的嵌套索引/ID。
 
-    QQ 对合并转发、聊天记录等消息可能在不同的 ext / msg_elements 字段里
-    放置 ``TMP_...`` / ``REFIDX_...`` 索引。这里全部登记，引用时逐个匹配。
+    注意：不能把 ``message_scene.ext.ref_msg_idx`` 或引用消息的
+    ``msg_elements[*].msg_idx`` 当成当前消息的索引，否则会把“引用它的那条
+    消息”（例如 /撤回 指令本身）误当成被引用消息。
     """
     values: set[str] = set()
-    for value in _ext_map(raw).values():
-        if value:
-            values.add(str(value))
+    ext = _ext_map(raw)
+    own_idx = ext.get("msg_idx", "")
+    if own_idx:
+        values.add(str(own_idx))
+
+    try:
+        is_quote_message = int(raw.get("message_type") or 0) == 103
+    except (TypeError, ValueError):
+        is_quote_message = False
+    if is_quote_message:
+        # 引用消息的 msg_elements 描述的是被引用的消息，不是当前消息。
+        return list(values)
 
     def walk(elements: Any) -> None:
         if not isinstance(elements, list):
@@ -1511,6 +1521,24 @@ class QQRecallByQuotePlugin(Star):
             target_id = self._resolve_quoted_message_id(
                 event, raw, group_openid
             )
+            command_message_id = str(
+                getattr(event.message_obj, "message_id", "") or ""
+            ).strip()
+            if target_id and command_message_id and target_id == command_message_id:
+                logger.error(
+                    "[%s] 拒绝撤回：解析到的目标是当前 /撤回 指令消息本身 | "
+                    "group=%s sender=%s message_id=%s",
+                    PLUGIN_NAME,
+                    group_openid,
+                    self._safe_sender(event),
+                    command_message_id,
+                )
+                await self._reply(
+                    event,
+                    "撤回失败：解析到的目标是 /撤回 指令消息本身，已取消。"
+                    "请重新引用要撤回的消息再试。",
+                )
+                return
             if not target_id:
                 from_bot = _quoted_author_is_bot(raw)
                 is_chat_record = _looks_like_chat_record(raw)

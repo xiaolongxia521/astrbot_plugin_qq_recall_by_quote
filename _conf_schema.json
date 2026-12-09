@@ -17,6 +17,20 @@
     "default": true,
     "hint": "关闭后，撤回成功或失败都不会在群里发言，失败原因只写入 AstrBot 日志。"
   },
+  "ambiguous_forward_policy": {
+    "description": "合并转发匹配到多条时的策略",
+    "type": "string",
+    "default": "skip",
+    "options": [
+      "skip",
+      "latest"
+    ],
+    "labels": [
+      "跳过（安全）",
+      "选择最近一条"
+    ],
+    "hint": "同一个人发了多条内容相同的合并转发时，skip 会放弃并避免误删；latest 会选择缓存里最近的一条。"
+  },
   "cache_ttl_seconds": {
     "description": "消息 ID 缓存时间（秒）",
     "type": "int",

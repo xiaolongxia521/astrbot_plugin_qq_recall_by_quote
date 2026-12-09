@@ -3,7 +3,7 @@ display_name: QQ 官方引用撤回
 desc: 群成员引用一条消息并发送 /撤回，即可让群管理员 QQ 官方机器人撤回该消息。
 short_desc: 引用消息 + /撤回，一条命令撤回被引用的消息。
 author: OpenCode
-version: 1.8.0
+version: 1.9.0
 astrbot_version: ">=4.16,<5"
 support_platforms:
   - qq_official

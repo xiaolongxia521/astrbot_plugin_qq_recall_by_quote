@@ -205,6 +205,33 @@ def _extract_inner_quote(raw: dict[str, Any]) -> str:
     return ""
 
 
+def _collect_alt_indices(raw: dict[str, Any]) -> list[str]:
+    """收集消息里可能出现的所有引用索引/ID。
+
+    QQ 对合并转发、聊天记录等消息可能在不同的 ext / msg_elements 字段里
+    放置 ``TMP_...`` / ``REFIDX_...`` 索引。这里全部登记，引用时逐个匹配。
+    """
+    values: set[str] = set()
+    for value in _ext_map(raw).values():
+        if value:
+            values.add(str(value))
+
+    def walk(elements: Any) -> None:
+        if not isinstance(elements, list):
+            return
+        for element in elements:
+            if not isinstance(element, dict):
+                continue
+            for key in ("msg_idx", "id", "message_id"):
+                value = element.get(key)
+                if value:
+                    values.add(str(value))
+            walk(element.get("msg_elements"))
+
+    walk(raw.get("msg_elements"))
+    return list(values)
+
+
 def _quoted_author_is_bot(raw: dict[str, Any]) -> bool:
     """判断引用事件里被引用的消息是不是机器人发的。"""
     elements = raw.get("msg_elements")
@@ -408,6 +435,7 @@ class QQRecallByQuotePlugin(Star):
                     content TEXT,
                     raw_content TEXT,
                     inner_quote TEXT,
+                    alt_indices TEXT,
                     message_type TEXT,
                     qq_timestamp TEXT,
                     attachments TEXT,
@@ -424,6 +452,10 @@ class QQRecallByQuotePlugin(Star):
             if "inner_quote" not in columns:
                 self._db.execute(
                     "ALTER TABLE messages ADD COLUMN inner_quote TEXT"
+                )
+            if "alt_indices" not in columns:
+                self._db.execute(
+                    "ALTER TABLE messages ADD COLUMN alt_indices TEXT"
                 )
             self._db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_idx "
@@ -472,8 +504,8 @@ class QQRecallByQuotePlugin(Star):
             """
             SELECT * FROM (
                 SELECT group_openid, message_id, msg_idx, sender, content,
-                       raw_content, inner_quote, message_type, qq_timestamp,
-                       attachments, created_at
+                       raw_content, inner_quote, alt_indices, message_type,
+                       qq_timestamp, attachments, created_at
                 FROM messages
                 WHERE created_at >= ?
                 ORDER BY created_at DESC
@@ -495,6 +527,7 @@ class QQRecallByQuotePlugin(Star):
                 content,
                 raw_content,
                 inner_quote,
+                alt_indices_json,
                 message_type,
                 qq_timestamp,
                 attachments_json,
@@ -504,6 +537,10 @@ class QQRecallByQuotePlugin(Star):
                 attachments = json.loads(attachments_json or "[]")
             except (TypeError, ValueError):
                 attachments = []
+            try:
+                alt_indices = json.loads(alt_indices_json or "[]")
+            except (TypeError, ValueError):
+                alt_indices = []
             age = max(0.0, now_wall - float(created_wall or now_wall))
             created_mono = now_mono - age
             record = {
@@ -513,6 +550,9 @@ class QQRecallByQuotePlugin(Star):
                 "content": content or "",
                 "raw_content": raw_content or "",
                 "inner_quote": inner_quote or "",
+                "alt_indices": alt_indices
+                if isinstance(alt_indices, list)
+                else [],
                 "attachments": attachments
                 if isinstance(attachments, list)
                 else [],
@@ -573,6 +613,7 @@ class QQRecallByQuotePlugin(Star):
         timestamp: str,
         attachments: list[dict[str, Any]],
         inner_quote: str = "",
+        alt_indices: list[str] | None = None,
     ) -> None:
         if self._db is None:
             return
@@ -581,9 +622,9 @@ class QQRecallByQuotePlugin(Star):
                 """
                 INSERT OR REPLACE INTO messages (
                     group_openid, message_id, msg_idx, sender, content,
-                    raw_content, inner_quote, message_type, qq_timestamp,
-                    attachments, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    raw_content, inner_quote, alt_indices, message_type,
+                    qq_timestamp, attachments, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     group_openid,
@@ -593,6 +634,7 @@ class QQRecallByQuotePlugin(Star):
                     content,
                     raw_content,
                     inner_quote,
+                    json.dumps(alt_indices or [], ensure_ascii=False),
                     str(message_type) if message_type is not None else "",
                     timestamp,
                     json.dumps(attachments, ensure_ascii=False),
@@ -698,6 +740,7 @@ class QQRecallByQuotePlugin(Star):
             message_type=raw.get("message_type"),
             timestamp=str(raw.get("timestamp") or ""),
             inner_quote=_extract_inner_quote(raw),
+            alt_indices=_collect_alt_indices(raw),
         )
 
         logger.debug(
@@ -724,6 +767,7 @@ class QQRecallByQuotePlugin(Star):
         message_type: Any = None,
         timestamp: str = "",
         inner_quote: str = "",
+        alt_indices: list[str] | None = None,
     ) -> None:
         """记录最近入站消息，用于引用索引对不上时按内容/附件兜底。"""
         now = time.monotonic()
@@ -734,6 +778,7 @@ class QQRecallByQuotePlugin(Star):
             "content": content,
             "raw_content": raw_content,
             "inner_quote": inner_quote,
+            "alt_indices": alt_indices or [],
             "attachments": attachments or [],
             "message_type": message_type,
             "timestamp": timestamp,
@@ -764,6 +809,7 @@ class QQRecallByQuotePlugin(Star):
             timestamp,
             attachments or [],
             inner_quote,
+            alt_indices or [],
         )
 
     def _prune_recent(self, records: list[dict[str, Any]], now: float) -> None:
@@ -775,6 +821,36 @@ class QQRecallByQuotePlugin(Star):
                 break
         if expire_count:
             del records[:expire_count]
+
+    def _find_by_alt_index(self, group_openid: str, key: str) -> str:
+        """用消息内嵌套的 msg_idx/id 等索引反查消息。"""
+        if not key:
+            return ""
+        records = self._recent_inbound.get(group_openid) or []
+        now = time.monotonic()
+        ids: list[str] = []
+        for record in records:
+            if float(record.get("expire_at") or 0) <= now:
+                continue
+            if key in (record.get("alt_indices") or []):
+                message_id = str(record.get("message_id") or "")
+                if message_id:
+                    ids.append(message_id)
+        unique = list(dict.fromkeys(ids))
+        if len(unique) == 1:
+            logger.debug(
+                "[%s] 引用索引未命中主缓存，通过嵌套索引匹配到 id=%s",
+                PLUGIN_NAME,
+                unique[0],
+            )
+            return unique[0]
+        if len(unique) > 1:
+            logger.warning(
+                "[%s] 嵌套索引匹配到多条消息，为避免误删已跳过：%s",
+                PLUGIN_NAME,
+                unique[:5],
+            )
+        return ""
 
     def _find_recent_inbound(
         self,
@@ -861,23 +937,42 @@ class QQRecallByQuotePlugin(Star):
                 if message_id:
                     prefix_matches.append((record, message_id))
 
-            forward_ids = [message_id for _, message_id in prefix_matches]
+            selected = prefix_matches
             if forward_items and prefix_matches:
                 filtered = [
-                    message_id
+                    (record, message_id)
                     for record, message_id in prefix_matches
                     if all(
-                        item in " ".join(
-                            str(record.get("content") or "").split()
-                        )
+                        item
+                        in " ".join(str(record.get("content") or "").split())
                         for item in forward_items
                     )
                 ]
-                forward_ids = filtered or forward_ids
+                if filtered:
+                    selected = filtered
 
-            matched = pick(
-                list(dict.fromkeys(forward_ids)), "合并转发"
+            forward_ids = list(
+                dict.fromkeys(message_id for _, message_id in selected)
             )
+            if (
+                len(forward_ids) > 1
+                and self.config.get("ambiguous_forward_policy", "skip")
+                == "latest"
+            ):
+                _, latest_id = max(
+                    selected,
+                    key=lambda item: float(
+                        item[0].get("created_at") or 0
+                    ),
+                )
+                logger.warning(
+                    "[%s] 合并转发匹配到多条，按 latest 策略选择最近一条：%s",
+                    PLUGIN_NAME,
+                    latest_id,
+                )
+                return latest_id
+
+            matched = pick(forward_ids, "合并转发")
             if matched:
                 return matched
 
@@ -989,6 +1084,7 @@ class QQRecallByQuotePlugin(Star):
             message_type=raw.get("message_type"),
             timestamp=str(raw.get("timestamp") or ""),
             inner_quote=_extract_inner_quote(raw),
+            alt_indices=_collect_alt_indices(raw),
         )
 
     @staticmethod
@@ -1594,6 +1690,12 @@ class QQRecallByQuotePlugin(Star):
             if cached:
                 return cached
 
+        # 合并转发/聊天记录等消息可能把索引放在嵌套 msg_elements 里。
+        for candidate in ordered:
+            found = self._find_by_alt_index(group_openid, candidate)
+            if found:
+                return found
+
         # 有些适配器/场景会直接给出 ROBOT1.0_... 形式的真实消息 ID。
         for candidate in ordered:
             if not candidate.upper().startswith(_INDEX_PREFIXES):
@@ -1660,6 +1762,10 @@ class QQRecallByQuotePlugin(Star):
                 "content": str(record.get("content") or "")[:30],
                 "inner_quote": str(record.get("inner_quote") or "")[:30],
                 "msg_idx": str(record.get("msg_idx") or "")[:30],
+                "alt_indices": [
+                    str(item)[:30]
+                    for item in (record.get("alt_indices") or [])[:3]
+                ],
                 "id": str(record.get("message_id") or "")[:18],
             }
             for record in recent[-5:]

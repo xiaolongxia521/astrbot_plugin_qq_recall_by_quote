@@ -1,0 +1,31 @@
+{
+  "only_group_admin": {
+    "description": "仅允许群主/管理员使用 /撤回",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭，任何群成员都可以触发撤回。开启后，仅群主、群管理员、AstrBot 管理员和 allowed_users 中的成员可用。"
+  },
+  "allowed_users": {
+    "description": "额外允许使用 /撤回 的成员 OpenID",
+    "type": "list",
+    "default": [],
+    "hint": "填写群成员的 member_openid。即使开启“仅允许群主/管理员”，这些成员也可以使用。"
+  },
+  "reply_enabled": {
+    "description": "是否在群内回复处理结果",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后，撤回成功或失败都不会在群里发言，失败原因只写入 AstrBot 日志。"
+  },
+  "cache_ttl_seconds": {
+    "description": "消息 ID 缓存时间（秒）",
+    "type": "int",
+    "default": 604800,
+    "slider": {
+      "min": 86400,
+      "max": 2592000,
+      "step": 3600
+    },
+    "hint": "缓存只用于找回原消息 ID，不是撤回时限。代码会强制至少保留 1 天（旧配置里的 180/600 秒也会按 1 天生效）。QQ 服务端是否允许撤回由接口返回决定。"
+  }
+}
